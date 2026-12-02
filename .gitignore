@@ -1,2 +1,9 @@
 .obsidian/workspace.json
 .obsidian/workspace-mobile.json
+# 私人输入与本机草稿
+/Raw resources/
+/个人学习笔记/
+/仅本机/
+/知识库/.发布锁/
+/知识库/.生成-*/
+__pycache__/

@@ -1,0 +1,411 @@
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+import sys
+import tempfile
+import unicodedata
+
+
+ROOT = Path(__file__).resolve().parents[1]
+RELEASE = ROOT / "知识库" / "读取"
+SCHEMA_VERSION = 1
+SHARD_BYTES = 24 * 1024
+DISCIPLINES = {
+    "哲学", "经济学", "历史", "政治学", "社会学", "心理学与精神分析",
+    "宗教学", "文学", "计算机科学", "数据科学与人工智能", "英语",
+    "教育", "传播学", "综合",
+}
+CLAIM_TYPES = {
+    "definition", "theorem", "method", "worked_example", "historical_fact",
+    "empirical_result", "author_argument", "source_account", "textual_context",
+}
+SOURCE_TYPES = {"book", "course_material", "public_clipping", "public_reference"}
+SOURCE_STATUS = {"reviewed", "partially_reviewed", "catalog_only"}
+SOURCE_TIERS = {
+    "primary_text", "official_reference", "academic_secondary",
+    "course_material", "interpretive_secondary",
+}
+ID_PATTERN = re.compile(r"[sk]-[a-f0-9]{20}$")
+SHA_PATTERN = re.compile(r"[a-f0-9]{64}$")
+TERMS = re.compile(r"[a-z0-9]+(?:[.+#-][a-z0-9+#]+)*|[\u3400-\u9fff]+")
+TOKEN_PATTERN = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----|"
+    r"gh[pousr]_[a-zA-Z0-9]{30,}|github_pat_[a-zA-Z0-9_]{45,}|"
+    r"sk-(?:proj-)?[a-zA-Z0-9_-]{25,}|AKIA[A-Z0-9]{16}"
+)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def stable_id(prefix, *parts):
+    material = "\x1f".join(normalize(part) for part in parts)
+    return f"{prefix}-{digest(material.encode('utf-8'))[:20]}"
+
+
+def normalize(value):
+    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def json_bytes(value):
+    return (json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode()
+
+
+def read_rows(path):
+    with path.open(encoding="utf-8") as stream:
+        for line_number, line in enumerate(stream, 1):
+            try:
+                row = json.loads(line, object_pairs_hook=unique_fields)
+                if not isinstance(row, dict):
+                    raise ValueError("expected a JSON object")
+            except ValueError as error:
+                raise ValueError(f"{path.name}:{line_number} {error}") from error
+            yield row
+
+
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate field {key}")
+        result[key] = value
+    return result
+
+
+def validate(rows):
+    ids = set()
+    sources = {}
+    claims = []
+    for row in rows:
+        row_id = row.get("id", "")
+        if not isinstance(row_id, str) or not ID_PATTERN.fullmatch(row_id) or row_id in ids:
+            raise ValueError(f"invalid or duplicate ID {row_id}")
+        ids.add(row_id)
+        try:
+            if row.get("schema_version") != SCHEMA_VERSION:
+                raise ValueError("unsupported schema version")
+            if not isinstance(row.get("title"), str) or not row["title"].strip():
+                raise ValueError("missing title")
+            if row.get("discipline") not in DISCIPLINES:
+                raise ValueError("unknown discipline")
+            encoded = json_bytes(row).decode()
+            if TOKEN_PATTERN.search(encoded):
+                raise ValueError("contains a credential marker")
+            if encoded != unicodedata.normalize("NFC", encoded):
+                raise ValueError("text must use Unicode NFC")
+            if row.get("record_type") == "source" and row_id.startswith("s-"):
+                check_source(row)
+                sources[row_id] = row
+            elif row.get("record_type") == "knowledge" and row_id.startswith("k-"):
+                check_knowledge(row)
+                claims.append(row)
+            else:
+                raise ValueError("unknown record type")
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError(f"{row_id} {error}") from error
+
+    seen = set()
+    for row in claims:
+        signature = (normalize(row["title"]), normalize(row["summary"]))
+        if signature in seen:
+            raise ValueError(f"{row['id']} duplicate content")
+        seen.add(signature)
+        for ref in row["source_refs"]:
+            source = sources.get(ref["source_id"])
+            if not source or source["status"] == "catalog_only":
+                raise ValueError(f"{row['id']} lacks a reviewed source")
+
+
+def check_source(row):
+    required = {
+        "schema_version", "id", "record_type", "title", "discipline", "source_type",
+        "source_tier", "status", "provenance",
+    }
+    allowed = required | {"authors", "genre", "note", "coverage", "aliases"}
+    if not required <= row.keys() <= allowed:
+        raise ValueError("invalid source fields")
+    if (row["source_type"] not in SOURCE_TYPES or row["status"] not in SOURCE_STATUS
+            or row["source_tier"] not in SOURCE_TIERS):
+        raise ValueError("invalid source classification")
+    provenance = row["provenance"]
+    if not isinstance(provenance, dict) or not provenance.keys() <= {"sha256", "commit", "path", "url"}:
+        raise ValueError("invalid provenance fields")
+    if "sha256" in provenance and not SHA_PATTERN.fullmatch(provenance["sha256"]):
+        raise ValueError("invalid source digest")
+    if "commit" in provenance and not re.fullmatch(r"[a-f0-9]{40}", provenance["commit"]):
+        raise ValueError("invalid Git commit")
+    if "path" in provenance:
+        path = provenance["path"]
+        allowed_path = path.startswith((
+            "知识库/", "Raw resources/", "Learning-Notes-2026/学业考试答辩/",
+            "Learning-Notes-2026/技术栈总结/", "Learning-Notes-2026/二级菜单学习记录/",
+            "考研专业学习/",
+        ))
+        if not allowed_path or ".." in path.split("/") or "\\" in path or "个人学习笔记" in path:
+            raise ValueError("source path outside the publication scope")
+    if "url" in provenance:
+        url = provenance["url"]
+        if not re.fullmatch(r"https://[^\s?#]+(?:#[^\s?]*)?", url) or "@" in url.split("/")[2]:
+            raise ValueError("invalid public URL")
+    if not ("sha256" in provenance or "url" in provenance):
+        raise ValueError("missing provenance")
+    if "path" in provenance and not {"commit", "sha256"} <= provenance.keys():
+        raise ValueError("missing repository source version")
+    for field in ("authors", "aliases"):
+        if field in row and not text_list(row[field], allow_empty=True):
+            raise ValueError(f"invalid {field}")
+    if "coverage" in row and not isinstance(row["coverage"], dict):
+        raise ValueError("invalid coverage")
+
+
+def text_list(values, allow_empty=False):
+    return (isinstance(values, list) and (allow_empty or bool(values))
+            and all(isinstance(value, str) and value.strip() for value in values))
+
+
+def check_knowledge(row):
+    required = {
+        "schema_version", "id", "record_type", "title", "discipline", "language",
+        "claim_type", "topics", "summary", "source_refs",
+    }
+    if not required <= row.keys() <= required | {"aliases", "scope", "observations"}:
+        raise ValueError("invalid knowledge fields")
+    if row["claim_type"] not in CLAIM_TYPES or row["language"] not in {"zh", "en"}:
+        raise ValueError("invalid claim type or language")
+    if not isinstance(row["summary"], str) or not row["summary"].strip() or len(row["summary"]) > 1600:
+        raise ValueError("knowledge summaries must have 1–1600 characters")
+    if not text_list(row["topics"]) or not text_list(row.get("aliases", []), allow_empty=True):
+        raise ValueError("invalid topics or aliases")
+    if "scope" in row and (not isinstance(row["scope"], str) or not row["scope"].strip()):
+        raise ValueError("invalid scope")
+    if "observations" in row:
+        check_observations(row["observations"])
+    refs = row["source_refs"]
+    if not isinstance(refs, list) or not refs:
+        raise ValueError("missing source references")
+    for ref in refs:
+        if (not isinstance(ref, dict) or set(ref) != {"source_id", "locator"}
+                or not ID_PATTERN.fullmatch(ref["source_id"]) or not ref["source_id"].startswith("s-")
+                or not isinstance(ref["locator"], str) or not ref["locator"].strip()):
+            raise ValueError("invalid source reference")
+
+
+def check_observations(observations):
+    if not isinstance(observations, list) or not observations:
+        raise ValueError("missing observations")
+    for item in observations:
+        fields = {"measure", "value", "unit", "period", "aggregation"}
+        if not isinstance(item, dict) or item.keys() != fields:
+            raise ValueError("invalid observation fields")
+        value = item["value"]
+        if type(value) not in {int, float} or not math.isfinite(value):
+            raise ValueError("invalid observation value")
+        if item["aggregation"] not in {"flow", "stock"}:
+            raise ValueError("invalid observation aggregation")
+        if not text_list([item[key] for key in ("measure", "unit", "period")]):
+            raise ValueError("missing observation context")
+
+
+def write_release(path, rows):
+    groups = defaultdict(list)
+    for row in rows:
+        group = "来源" if row["record_type"] == "source" else row["discipline"]
+        groups[group].append(row)
+    files = []
+    source_locations = {}
+    for group, records in sorted(groups.items()):
+        records.sort(key=lambda row: (normalize(row["title"]), row["id"]))
+        payload = bytearray()
+        shard = []
+        number = 1
+        for row in records:
+            line = json_bytes(row)
+            if len(line) > SHARD_BYTES:
+                raise ValueError(f"{row['id']} exceeds shard size")
+            if len(payload) + len(line) > SHARD_BYTES:
+                files.append(write_shard(path, group, number, payload, shard))
+                payload = bytearray()
+                shard = []
+                number += 1
+            payload.extend(line)
+            shard.append(row)
+            if group == "来源":
+                source_locations[row["id"]] = [f"{group}/{number:03d}.jsonl", len(shard)]
+        files.append(write_shard(path, group, number, payload, shard))
+
+    manifest = {
+        "schema_version": SCHEMA_VERSION,
+        "encoding": "UTF-8",
+        "counts": dict(sorted(Counter(row["record_type"] for row in rows).items())),
+        "source_status": dict(sorted(Counter(
+            row["status"] for row in rows if row["record_type"] == "source"
+        ).items())),
+        "source_types": dict(sorted(Counter(
+            row["source_type"] for row in rows if row["record_type"] == "source"
+        ).items())),
+        "claim_types": dict(sorted(Counter(
+            row["claim_type"] for row in rows if row["record_type"] == "knowledge"
+        ).items())),
+        "files": files,
+        "source_locations": dict(sorted(source_locations.items())),
+    }
+    (path / "范围.json").write_bytes(json_bytes(manifest))
+    lines = [
+        "# 读取索引", "", "按问题选择学科分片，再用记录的来源 ID 查询来源表。",
+        "学科条目带证据位置。用范围文件的 `source_locations` 从来源 ID 查对应分片和行号。", "",
+        "[范围与校验信息](范围.json)", "", "| 学科或记录类型 | JSONL | 行数 | 常见主题 |",
+        "| --- | --- | ---: | --- |",
+    ]
+    for entry in files:
+        file = entry["file"]
+        topics = "、".join(entry["topics"]).replace("|", "\\|").replace("\n", " ")
+        lines.append(f"| {entry['group']} | [{Path(file).stem}]({file}) | {entry['rows']} | {topics} |")
+    (path / "索引.md").write_bytes(("\n".join(lines) + "\n").encode())
+
+
+def write_shard(path, group, number, payload, rows):
+    relative = f"{group}/{number:03d}.jsonl"
+    file = path / relative
+    file.parent.mkdir(exist_ok=True)
+    file.write_bytes(payload)
+    topics = Counter(topic for row in rows for topic in row.get("topics", []))
+    ranked = sorted(topics, key=lambda name: (-topics[name], normalize(name)))[:7]
+    return {
+        "group": group, "file": relative, "rows": len(rows), "bytes": len(payload),
+        "sha256": digest(payload), "topics": ranked,
+    }
+
+
+def release_rows(path):
+    files = sorted(path.glob("*/*.jsonl"))
+    if not files:
+        raise ValueError(f"{path} does not have any JSONL shards")
+    return [row for file in files for row in read_rows(file)]
+
+
+def verify(path):
+    rows = release_rows(path)
+    validate(rows)
+    with tempfile.TemporaryDirectory(prefix="third-brain-verify-") as scratch:
+        expected = Path(scratch)
+        write_release(expected, rows)
+        names = {file.relative_to(expected) for file in expected.rglob("*") if file.is_file()}
+        actual = {file.relative_to(path) for file in path.rglob("*") if file.is_file()}
+        if actual != names or any((path / name).read_bytes() != (expected / name).read_bytes() for name in names):
+            raise ValueError("shards, counts, hashes or index differ from the canonical release")
+    return rows
+
+
+def publish(batch):
+    RELEASE.parent.mkdir(parents=True, exist_ok=True)
+    lock = RELEASE.parent / ".发布锁"
+    lock.mkdir()
+    try:
+        current = verify(RELEASE) if RELEASE.exists() else []
+        updates = list(read_rows(batch))
+        update_ids = [row.get("id") for row in updates]
+        if not updates or len(set(update_ids)) != len(update_ids):
+            raise ValueError("batch must contain distinct IDs and at least one record")
+        by_id = {row["id"]: row for row in current}
+        if all(row == by_id.get(row["id"]) for row in updates):
+            return current
+        by_id.update((row["id"], row) for row in updates)
+        merged = list(by_id.values())
+        validate(merged)
+        with tempfile.TemporaryDirectory(prefix=".生成-", dir=RELEASE.parent) as scratch:
+            staged = Path(scratch) / "staged"
+            staged.mkdir()
+            write_release(staged, merged)
+            verify(staged)
+            rename_release(staged, Path(scratch) / "previous")
+        return merged
+    finally:
+        lock.rmdir()
+
+
+def rename_release(staged, previous):
+    try:
+        if RELEASE.exists():
+            RELEASE.rename(previous)
+        staged.rename(RELEASE)
+    except BaseException:
+        if previous.exists() and not RELEASE.exists():
+            previous.rename(RELEASE)
+        raise
+
+
+def terms(value):
+    result = set()
+    for word in TERMS.findall(normalize(value)):
+        if "\u3400" <= word[0] <= "\u9fff" and len(word) > 1:
+            result.update(word[index:index + 2] for index in range(len(word) - 1))
+        else:
+            result.add(word)
+    return result
+
+
+def search(query, discipline, limit, budget):
+    wanted = terms(query)
+    if not wanted:
+        raise ValueError("enter a keyword or question")
+    scored = []
+    for file in sorted(RELEASE.glob("*/*.jsonl")):
+        if file.parent.name == "来源" or discipline and file.parent.name != discipline:
+            continue
+        for number, row in enumerate(read_rows(file), 1):
+            labels = " ".join([row["title"], *row.get("aliases", []), *row["topics"]])
+            label_match = wanted & terms(labels)
+            summary_match = wanted & terms(row["summary"])
+            score = 3 * len(label_match) + len(summary_match)
+            if score:
+                if normalize(query) in normalize(labels):
+                    score += 6
+                scored.append((-score, file.relative_to(ROOT).as_posix(), number, row))
+    remaining = budget
+    emitted = 0
+    for score, file, number, row in sorted(scored):
+        characters = len(row["title"]) + len(row["summary"])
+        if characters > remaining:
+            continue
+        hit = {"file": file, "line": number, "score": -score, "record": row}
+        sys.stdout.buffer.write(json_bytes(hit))
+        remaining -= characters
+        emitted += 1
+        if emitted == limit:
+            break
+
+
+def main():
+    parser = argparse.ArgumentParser(description="第三大脑 JSONL 发布与检索")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("verify")
+    publisher = commands.add_parser("publish")
+    publisher.add_argument("batch", type=Path, help="审核后的 UTF-8 JSONL 增量")
+    finder = commands.add_parser("find")
+    finder.add_argument("query")
+    finder.add_argument("--discipline", choices=sorted(DISCIPLINES))
+    finder.add_argument("--limit", type=int, default=8)
+    finder.add_argument("--budget", type=int, default=3000, help="上限为命中标题与摘要的总字符数")
+    args = parser.parse_args()
+    try:
+        if args.command == "find":
+            if args.limit <= 0 or args.budget <= 0:
+                parser.error("--limit and --budget must be greater than zero")
+            search(args.query, args.discipline, args.limit, args.budget)
+            return
+        rows = publish(args.batch) if args.command == "publish" else verify(RELEASE)
+        counts = Counter(row["record_type"] for row in rows)
+        print(f"Verified {counts['knowledge']} knowledge records, {counts['source']} sources")
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        parser.exit(1, f"{error}\n")
+
+
+if __name__ == "__main__":
+    main()
