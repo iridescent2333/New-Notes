@@ -7,6 +7,7 @@ import json
 import math
 from pathlib import Path
 import re
+import shutil
 import sys
 import tempfile
 import unicodedata
@@ -319,12 +320,19 @@ def publish(batch):
         by_id.update((row["id"], row) for row in updates)
         merged = list(by_id.values())
         validate(merged)
-        with tempfile.TemporaryDirectory(prefix=".生成-", dir=RELEASE.parent) as scratch:
-            staged = Path(scratch) / "staged"
+        scratch = Path(tempfile.mkdtemp(prefix=".生成-", dir=RELEASE.parent))
+        previous = scratch / "previous"
+        installed = False
+        try:
+            staged = scratch / "staged"
             staged.mkdir()
             write_release(staged, merged)
             verify(staged)
-            rename_release(staged, Path(scratch) / "previous")
+            rename_release(staged, previous)
+            installed = True
+        finally:
+            if installed or not previous.exists():
+                shutil.rmtree(scratch)
         return merged
     finally:
         lock.rmdir()
