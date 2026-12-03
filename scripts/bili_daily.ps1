@@ -11,15 +11,27 @@ try {
 try {
     $env:PYTHONIOENCODING = 'utf-8'
     $env:THIRD_BRAIN_BILI_HOME = $local
-    $codex = (Get-Command codex -ErrorAction Stop).Source
-    $prompt = Get-Content -LiteralPath (Join-Path $root 'scripts/bili_daily_prompt.md') -Raw -Encoding utf8
     $log = Join-Path $local 'daily-run.log'
     $started = Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'
     Add-Content -LiteralPath $log -Value "Started $started" -Encoding utf8
-    & $codex exec --ignore-user-config --ephemeral --sandbox workspace-write -C $root $prompt *>> $log
+    $python = Join-Path $env:LOCALAPPDATA 'Programs/Python/Python312/python.exe'
+    & $python -B -X utf8 (Join-Path $root 'scripts/bili_collect.py') refresh 3546810354239903 --max-pages 40 *>> $log
+    $collectCode = $LASTEXITCODE
+    Add-Content -LiteralPath $log -Value "Collection exit $collectCode" -Encoding utf8
+    if ($collectCode -notin @(0, 2)) { exit $collectCode }
+    $codex = (Get-Command codex -ErrorAction Stop).Source
+    $prompt = Get-Content -LiteralPath (Join-Path $root 'scripts/bili_daily_prompt.md') -Raw -Encoding utf8
+    $schema = Join-Path $root 'scripts/bili_daily_schema.json'
+    $result = Join-Path $local 'daily-result.json'
+    if (Test-Path -LiteralPath $result) { Remove-Item -LiteralPath $result }
+    & $codex exec --ignore-user-config --ephemeral --sandbox workspace-write -C $root --output-schema $schema -o $result $prompt *>> $log
     $code = $LASTEXITCODE
-    Add-Content -LiteralPath $log -Value "Exit $code" -Encoding utf8
-    exit $code
+    if ($code -eq 0 -and (Test-Path -LiteralPath $result)) {
+        $status = Get-Content -LiteralPath $result -Raw -Encoding utf8 | ConvertFrom-Json
+        if ($status.status -eq 'success') { exit 0 }
+    }
+    Add-Content -LiteralPath $log -Value "Knowledge integration incomplete" -Encoding utf8
+    exit 1
 } finally {
     $lock.Dispose()
 }
