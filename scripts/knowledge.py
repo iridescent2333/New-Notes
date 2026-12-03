@@ -20,13 +20,17 @@ SHARD_BYTES = 24 * 1024
 DISCIPLINES = {
     "哲学", "经济学", "历史", "政治学", "社会学", "心理学与精神分析",
     "宗教学", "文学", "计算机科学", "数据科学与人工智能", "英语",
-    "教育", "传播学", "综合",
+    "教育", "传播学", "综合", "数学", "物理学", "自然科学", "生命科学", "科学哲学",
 }
 CLAIM_TYPES = {
     "definition", "theorem", "method", "worked_example", "historical_fact",
     "empirical_result", "author_argument", "source_account", "textual_context",
 }
-SOURCE_TYPES = {"book", "course_material", "public_clipping", "public_reference"}
+SOURCE_TYPES = {"book", "course_material", "public_clipping", "public_reference", "public_video"}
+FRAMEWORKS = {
+    "science_foundations": "科学与哲学基础",
+    "postmodern_inquiry": "后现代科学观与哲学",
+}
 SOURCE_STATUS = {"reviewed", "partially_reviewed", "catalog_only"}
 SOURCE_TIERS = {
     "primary_text", "official_reference", "academic_secondary",
@@ -176,7 +180,7 @@ def check_knowledge(row):
         "schema_version", "id", "record_type", "title", "discipline", "language",
         "claim_type", "topics", "summary", "source_refs",
     }
-    if not required <= row.keys() <= required | {"aliases", "scope", "observations"}:
+    if not required <= row.keys() <= required | {"aliases", "scope", "observations", "frameworks"}:
         raise ValueError("invalid knowledge fields")
     if row["claim_type"] not in CLAIM_TYPES or row["language"] not in {"zh", "en"}:
         raise ValueError("invalid claim type or language")
@@ -186,6 +190,11 @@ def check_knowledge(row):
         raise ValueError("invalid topics or aliases")
     if "scope" in row and (not isinstance(row["scope"], str) or not row["scope"].strip()):
         raise ValueError("invalid scope")
+    if "frameworks" in row and (
+        not text_list(row["frameworks"]) or set(row["frameworks"]) - FRAMEWORKS.keys()
+        or len(set(row["frameworks"])) != len(row["frameworks"])
+    ):
+        raise ValueError("invalid study frameworks")
     if "observations" in row:
         check_observations(row["observations"])
     refs = row["source_refs"]
@@ -221,6 +230,7 @@ def write_release(path, rows):
         groups[group].append(row)
     files = []
     source_locations = {}
+    framework_locations = defaultdict(list)
     for group, records in sorted(groups.items()):
         records.sort(key=lambda row: (normalize(row["title"]), row["id"]))
         payload = bytearray()
@@ -237,8 +247,11 @@ def write_release(path, rows):
                 number += 1
             payload.extend(line)
             shard.append(row)
+            location = [f"{group}/{number:03d}.jsonl", len(shard)]
             if group == "来源":
-                source_locations[row["id"]] = [f"{group}/{number:03d}.jsonl", len(shard)]
+                source_locations[row["id"]] = location
+            for framework in row.get("frameworks", []):
+                framework_locations[framework].append({"id": row["id"], "title": row["title"], "location": location})
         files.append(write_shard(path, group, number, payload, shard))
 
     manifest = {
@@ -257,6 +270,11 @@ def write_release(path, rows):
         "files": files,
         "source_locations": dict(sorted(source_locations.items())),
     }
+    if framework_locations:
+        manifest["frameworks"] = {
+            key: {"title": FRAMEWORKS[key], "rows": len(records), "entries": records}
+            for key, records in sorted(framework_locations.items())
+        }
     (path / "范围.json").write_bytes(json_bytes(manifest))
     lines = [
         "# 读取索引", "", "按问题选择学科分片，再用记录的来源 ID 查询来源表。",
@@ -264,6 +282,8 @@ def write_release(path, rows):
         "[范围与校验信息](范围.json)", "", "| 学科或记录类型 | JSONL | 行数 | 常见主题 |",
         "| --- | --- | ---: | --- |",
     ]
+    if framework_locations:
+        lines[3:3] = ["按 [学习体系](../体系索引.md) 阅读，并用范围文件的 frameworks 查看条目位置。", ""]
     for entry in files:
         file = entry["file"]
         topics = "、".join(entry["topics"]).replace("|", "\\|").replace("\n", " ")
@@ -359,7 +379,7 @@ def terms(value):
     return result
 
 
-def search(query, discipline, limit, budget):
+def search(query, discipline, limit, budget, framework=None):
     wanted = terms(query)
     if not wanted:
         raise ValueError("enter a keyword or question")
@@ -368,6 +388,8 @@ def search(query, discipline, limit, budget):
         if file.parent.name == "来源" or discipline and file.parent.name != discipline:
             continue
         for number, row in enumerate(read_rows(file), 1):
+            if framework and framework not in row.get("frameworks", []):
+                continue
             labels = " ".join([row["title"], *row.get("aliases", []), *row["topics"]])
             label_match = wanted & terms(labels)
             summary_match = wanted & terms(row["summary"])
@@ -399,6 +421,7 @@ def main():
     finder = commands.add_parser("find")
     finder.add_argument("query")
     finder.add_argument("--discipline", choices=sorted(DISCIPLINES))
+    finder.add_argument("--framework", choices=sorted(FRAMEWORKS))
     finder.add_argument("--limit", type=int, default=8)
     finder.add_argument("--budget", type=int, default=3000, help="上限为命中标题与摘要的总字符数")
     args = parser.parse_args()
@@ -406,7 +429,7 @@ def main():
         if args.command == "find":
             if args.limit <= 0 or args.budget <= 0:
                 parser.error("--limit and --budget must be greater than zero")
-            search(args.query, args.discipline, args.limit, args.budget)
+            search(args.query, args.discipline, args.limit, args.budget, args.framework)
             return
         rows = publish(args.batch) if args.command == "publish" else verify(RELEASE)
         counts = Counter(row["record_type"] for row in rows)
