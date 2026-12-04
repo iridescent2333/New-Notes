@@ -324,7 +324,7 @@ def verify(path):
     return rows
 
 
-def publish(batch):
+def publish(batch, preserve_existing_sources=False):
     RELEASE.parent.mkdir(parents=True, exist_ok=True)
     lock = RELEASE.parent / ".发布锁"
     lock.mkdir()
@@ -335,6 +335,15 @@ def publish(batch):
         if not updates or len(set(update_ids)) != len(update_ids):
             raise ValueError("batch must contain distinct IDs and at least one record")
         by_id = {row["id"]: row for row in current}
+        if preserve_existing_sources:
+            for row in updates:
+                existing = by_id.get(row["id"])
+                if row.get("record_type") == "source" and existing:
+                    if (existing.get("record_type") != "source"
+                            or existing.get("provenance", {}).get("url") != row.get("provenance", {}).get("url")):
+                        raise ValueError("existing source identity differs")
+            updates = [row for row in updates
+                       if not (row.get("record_type") == "source" and row["id"] in by_id)]
         if all(row == by_id.get(row["id"]) for row in updates):
             return current
         by_id.update((row["id"], row) for row in updates)
@@ -418,6 +427,8 @@ def main():
     commands.add_parser("verify")
     publisher = commands.add_parser("publish")
     publisher.add_argument("batch", type=Path, help="审核后的 UTF-8 JSONL 增量")
+    publisher.add_argument("--preserve-existing-sources", action="store_true",
+                           help="保留已存在且 URL 一致的来源记录")
     finder = commands.add_parser("find")
     finder.add_argument("query")
     finder.add_argument("--discipline", choices=sorted(DISCIPLINES))
@@ -431,7 +442,7 @@ def main():
                 parser.error("--limit and --budget must be greater than zero")
             search(args.query, args.discipline, args.limit, args.budget, args.framework)
             return
-        rows = publish(args.batch) if args.command == "publish" else verify(RELEASE)
+        rows = publish(args.batch, args.preserve_existing_sources) if args.command == "publish" else verify(RELEASE)
         counts = Counter(row["record_type"] for row in rows)
         print(f"Verified {counts['knowledge']} knowledge records, {counts['source']} sources")
     except (OSError, KeyError, TypeError, ValueError) as error:

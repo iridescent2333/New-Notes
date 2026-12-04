@@ -1,20 +1,48 @@
-"""Transcribe publicly accessible Bilibili video audio on this computer."""
+"""Obtain time-coded text for explicitly selected public Bilibili videos."""
 import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 HOME = Path(os.environ.get("THIRD_BRAIN_BILI_HOME", ROOT / "仅本机" / "bilibili"))
 DEFAULT_MODEL = Path(r"D:\55555\Sol-Second-Brain\B站收藏库\.local\models\models--mobiuslabsgmbh--faster-whisper-large-v3-turbo")
 BVID = re.compile(r"BV[A-Za-z0-9]{10}")
+API = "https://api.bilibili.com"
+VIDEO = "https://www.bilibili.com/video/"
+HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.bilibili.com/"}
+SRT_TIME = re.compile(
+    r"(?P<start>\d{2,}:\d{2}:\d{2}[,.]\d{3})\s+-->\s+(?P<end>\d{2,}:\d{2}:\d{2}[,.]\d{3})(?:\s+.*)?"
+)
+
+
+@contextmanager
+def local_lock(path):
+    """Release the lock with the process, including after an interrupted worker."""
+    with path.open("a+b") as handle:
+        if handle.tell() == 0:
+            handle.write(b"\0")
+            handle.flush()
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
 
 
 def model_dir(root):
@@ -28,78 +56,276 @@ def model_dir(root):
     raise FileNotFoundError("本机 Whisper 模型不存在")
 
 
-def get_view(bvid):
-    url = "https://api.bilibili.com/x/web-interface/view?" + urlencode({"bvid": bvid})
-    request = Request(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.bilibili.com/"})
-    with urlopen(request, timeout=25) as response:
-        obj = json.load(response)
-    if obj.get("code") != 0 or not obj.get("data", {}).get("pages"):
-        raise ValueError("视频信息不可用")
+def get_bytes(url):
+    with urlopen(Request(url, headers=HEADERS), timeout=25) as response:
+        return response.read()
+
+
+def endpoint(path, **params):
+    obj = json.loads(get_bytes(API + path + "?" + urlencode(params)))
+    if obj.get("code") != 0 or not isinstance(obj.get("data"), dict):
+        raise ValueError(f"B站返回 {obj.get('code')}，无法读取 {path}")
     return obj["data"]
 
 
-def transcribe(bvid, model_root):
+def get_view(bvid):
+    view = endpoint("/x/web-interface/view", bvid=bvid)
+    if view.get("bvid") != bvid or not view.get("pages"):
+        raise ValueError("视频或分P信息不可用")
+    return view
+
+
+def validate_segments(rows, duration):
+    if not rows:
+        raise ValueError("字幕没有可用文字")
+    previous = -1
+    for segment in rows:
+        start, end = segment["start"], segment["end"]
+        if (not math.isfinite(start) or not math.isfinite(end)
+                or not 0 <= start < end <= duration + 2 or start < previous
+                or not isinstance(segment["text"], str) or not segment["text"].strip()):
+            raise ValueError("分段时间戳或文本无效")
+        previous = start
+
+
+def source_url(url):
+    parts = urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
+        raise ValueError("来源地址必须为可公开访问的 HTTPS URL")
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+
+
+def official_subtitles(bvid, page):
+    data = endpoint("/x/player/v2", bvid=bvid, cid=page["cid"])
+    captions = (data.get("subtitle") or {}).get("subtitles") or []
+    tracks = [track for track in captions if track.get("subtitle_url")]
+    if not tracks:
+        return None
+    tracks.sort(key=lambda track: ("zh" not in str(track.get("lan", "")),
+                                   str(track.get("lan", "")).startswith("ai-")))
+    track = tracks[0]
+    url = str(track["subtitle_url"])
+    if url.startswith("//"):
+        url = "https:" + url
+    clean_url = source_url(url)
+    hostname = urlsplit(clean_url).hostname
+    if not hostname.endswith((".bilivideo.com", ".hdslb.com", ".bilibili.com")):
+        raise ValueError("字幕地址不在哔哩哔哩媒体域名下")
+    raw = get_bytes(url)
+    rows = sorted([
+        {"start": float(row["from"]), "end": float(row["to"]), "text": row["content"].strip()}
+        for row in json.loads(raw).get("body", []) if row.get("content", "").strip()
+    ], key=lambda row: row["start"])
+    validate_segments(rows, int(page["duration"]))
+    return {
+        "method": "official_subtitle",
+        "language": track.get("lan"),
+        "segments": rows,
+        "subtitle_sha256": hashlib.sha256(raw).hexdigest(),
+        "text_source_url": clean_url,
+    }
+
+
+def srt_seconds(timestamp):
+    hours, minutes, seconds = timestamp.replace(",", ".").split(":")
+    return round(int(hours) * 3600 + int(minutes) * 60 + float(seconds), 3)
+
+
+def imported_subtitles(path, url, page, language):
+    raw = path.read_bytes()
+    content = raw.decode("utf-8-sig")
+    rows = []
+    for block in re.split(r"\n\s*\n", content.replace("\r\n", "\n").strip()):
+        lines = block.strip().splitlines()
+        if lines and lines[0].strip().isdigit():
+            lines = lines[1:]
+        match = SRT_TIME.fullmatch(lines[0].strip()) if lines else None
+        if not match or len(lines) < 2:
+            raise ValueError(f"SRT 存在无法解析的分段（P{page['page']}）")
+        rows.append({"start": srt_seconds(match["start"]), "end": srt_seconds(match["end"]),
+                     "text": "\n".join(lines[1:]).strip()})
+    rows.sort(key=lambda row: row["start"])
+    validate_segments(rows, int(page["duration"]))
+    return {
+        "method": "public_srt_import",
+        "language": language,
+        "segments": rows,
+        "subtitle_sha256": hashlib.sha256(raw).hexdigest(),
+        "text_source_url": source_url(url),
+    }
+
+
+def audio_text(bvid, page, model, scratch):
     import av
     import numpy as np
-    from faster_whisper import WhisperModel
 
+    number = int(page["page"])
+    with tempfile.TemporaryDirectory(prefix="bili-audio-", dir=scratch) as audio_folder:
+        template = str(Path(audio_folder) / "audio.%(ext)s")
+        subprocess.run([sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist",
+                        "--quiet", "-f", "bestaudio", "-o", template, "--",
+                        f"{VIDEO}{bvid}/?p={number}"],
+                       check=True, timeout=1200, stdin=subprocess.DEVNULL)
+        audio = next((path for path in Path(audio_folder).glob("audio.*")
+                      if path.suffix in {".m4a", ".mp4", ".webm", ".opus", ".aac", ".mp3"}), None)
+        if audio is None:
+            raise ValueError(f"P{number} 缺少公开可读音频")
+        with audio.open("rb") as stream:
+            sha = hashlib.file_digest(stream, "sha256").hexdigest()
+        with av.open(str(audio), mode="r") as container:
+            resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
+            frames = [converted.to_ndarray().ravel() for frame in container.decode(audio=0)
+                      for converted in resampler.resample(frame)]
+            frames.extend(converted.to_ndarray().ravel() for converted in resampler.resample(None))
+    if not frames:
+        raise ValueError(f"P{number} 音频解码结果为空")
+    samples = np.concatenate(frames).astype(np.float32) / 32768
+    expected = int(page["duration"])
+    duration = len(samples) / 16000
+    if abs(duration - expected) > max(3, expected * 0.005):
+        raise ValueError(f"P{number} 音频时长与平台不符")
+    segments, info = model.transcribe(samples, beam_size=2, vad_filter=True,
+                                       condition_on_previous_text=False)
+    rows = [{"start": round(seg.start, 3), "end": round(seg.end, 3), "text": seg.text.strip(),
+             "avg_logprob": seg.avg_logprob, "no_speech_prob": seg.no_speech_prob}
+            for seg in segments if seg.text.strip()]
+    validate_segments(rows, duration)
+    return {
+        "method": "local_asr",
+        "language": info.language,
+        "segments": rows,
+        "audio_duration_seconds": round(duration, 3),
+        "audio_sha256": sha,
+    }
+
+
+def save_transcript(target, result):
+    with tempfile.NamedTemporaryFile(mode="w", dir=target.parent, prefix=target.stem + "-",
+                                     suffix=".tmp", encoding="utf-8", delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(result, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            stream.write("\n")
+        except BaseException:
+            stream.close()
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def existing_parts(target, bvid, pages):
+    if not target.exists():
+        return {}
+    prior = json.loads(target.read_text(encoding="utf-8"))
+    if prior.get("schema_version") != 1 or prior.get("bvid") != bvid:
+        raise ValueError("本机已有转写的格式或视频 ID 不匹配")
+    parts = {}
+    for part in prior["parts"]:
+        latest = pages.get(part["page"])
+        if latest and latest["cid"] == part["cid"] and latest["duration"] == part["duration_seconds"]:
+            validate_segments(part["segments"], part.get("audio_duration_seconds", part["duration_seconds"]))
+            parts[part["page"]] = {"review_status": "unreviewed", **part}
+    return parts
+
+
+def transcribe(bvid, model_root, selected=None, imported=None, language=None, captions_only=False):
     view = get_view(bvid)
+    pages = {int(page["page"]): page for page in view["pages"]}
+    chosen = sorted(set(selected or pages))
+    imported = imported or {}
+    if set(chosen) - pages.keys() or imported.keys() - set(chosen):
+        raise ValueError("指定分P不存在，或 SRT 分P不在本次选择范围内")
     target = HOME / "transcripts" / (bvid + ".json")
     target.parent.mkdir(parents=True, exist_ok=True)
-    model = WhisperModel(str(model_dir(model_root)), device="cpu", compute_type="int8",
-                         cpu_threads=8, local_files_only=True)
-    parts = []
-    with tempfile.TemporaryDirectory(prefix="bili-audio-", dir=HOME) as scratch:
-        for page in view["pages"]:
-            number = int(page["page"])
-            template = str(Path(scratch) / f"p{number}.%(ext)s")
-            subprocess.run([sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist",
-                            "--quiet", "-f", "bestaudio", "-o", template, "--",
-                            f"https://www.bilibili.com/video/{bvid}/?p={number}"],
-                           check=True, timeout=1200, stdin=subprocess.DEVNULL)
-            audio = next(Path(scratch).glob(f"p{number}.*"))
-            with audio.open("rb") as stream:
-                sha = hashlib.file_digest(stream, "sha256").hexdigest()
-            with av.open(str(audio), mode="r") as container:
-                resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
-                frames = [converted.to_ndarray().ravel() for frame in container.decode(audio=0)
-                          for converted in resampler.resample(frame)]
-                frames.extend(converted.to_ndarray().ravel() for converted in resampler.resample(None))
-            if not frames:
-                raise ValueError(f"P{number} 缺少音频")
-            samples = np.concatenate(frames).astype(np.float32) / 32768
-            segments, info = model.transcribe(samples, beam_size=2, vad_filter=True,
-                                               condition_on_previous_text=False)
-            expected = int(page["duration"])
-            if abs(info.duration - expected) > max(5, expected * 0.02):
-                raise ValueError(f"P{number} 音频时长与平台不符")
-            rows = [{"start": round(s.start, 3), "end": round(s.end, 3), "text": s.text.strip(),
-                     "avg_logprob": s.avg_logprob, "no_speech_prob": s.no_speech_prob}
-                    for s in segments if s.text.strip()]
-            if not rows:
-                raise ValueError(f"P{number} 未生成转写")
-            parts.append({"page": number, "cid": page["cid"], "title": page["part"],
-                          "duration_seconds": expected, "audio_duration_seconds": round(info.duration, 3),
-                          "audio_sha256": sha, "method": "local_asr", "language": info.language,
-                          "segments": rows})
-    result = {"schema_version": 1, "bvid": bvid, "url": f"https://www.bilibili.com/video/{bvid}/",
-              "title": view["title"], "author": view["owner"]["name"],
-              "completeness": "all_audio_processed_asr_unreviewed", "parts": parts}
-    temporary = target.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf8")
-    os.replace(temporary, target)
-    print(f"{bvid}: 已转写 {len(parts)} 个分P，待核查")
+    if target.with_suffix(".lock").is_dir():
+        raise ValueError("存在旧版转写进程锁；需先核对旧进程状态")
+    with local_lock(target.with_suffix(".lck")):
+        parts = existing_parts(target, bvid, pages)
+        model = None
+        for number in chosen:
+            if number in parts and number not in imported:
+                continue
+            page = pages[number]
+            if number in imported:
+                path, url = imported[number]
+                text = imported_subtitles(path, url, page, language)
+            else:
+                text = official_subtitles(bvid, page)
+            if text is None:
+                if captions_only:
+                    raise ValueError(f"P{number} 没有可访问的平台字幕")
+                print(f"{bvid} P{number}: 开始处理公开音轨", flush=True)
+                if model is None:
+                    from faster_whisper import WhisperModel
+
+                    model = WhisperModel(str(model_dir(model_root)), device="cpu", compute_type="int8",
+                                         cpu_threads=8, local_files_only=True)
+                text = audio_text(bvid, page, model, HOME)
+            parts[number] = {
+                "page": number,
+                "cid": page["cid"],
+                "title": page["part"],
+                "duration_seconds": int(page["duration"]),
+                "review_status": "unreviewed",
+                **text,
+            }
+            complete = set(parts) == set(pages)
+            if complete and all(part["method"] == "local_asr" for part in parts.values()):
+                completeness = "all_audio_processed_asr_unreviewed"
+            elif complete:
+                completeness = "all_parts_text_available_unreviewed"
+            else:
+                completeness = "selected_parts_text_available_unreviewed"
+            save_transcript(target, {
+                "schema_version": 1,
+                "bvid": bvid,
+                "url": f"{VIDEO}{bvid}/",
+                "title": view["title"],
+                "author": view["owner"]["name"],
+                "retrieved_at": datetime.now(timezone.utc).isoformat(),
+                "completeness": completeness,
+                "part_count": len(pages),
+                "parts": [parts[key] for key in sorted(parts)],
+            })
+            print(f"{bvid} P{number}: {text['method']}，{len(text['segments'])} 段，待核查", flush=True)
+        print(f"{bvid}: 本机有 {len(parts)}/{len(pages)} 个分P的文本")
+
+
+def page_options(items, label):
+    result = {}
+    for option in items:
+        number, separator, value = option.partition("=")
+        if not separator or not number.isdecimal() or int(number) < 1 or not value or int(number) in result:
+            raise ValueError(f"{label} 需按 分P编号=值 格式提供，每个分P仅一次")
+        result[int(number)] = value
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bvid")
     parser.add_argument("--model-dir", type=Path, default=DEFAULT_MODEL)
+    parser.add_argument("--part", type=int, action="append", help="指定分P，可重复。默认检查所有分P")
+    parser.add_argument("--captions-only", action="store_true", help="缺少字幕时停止，关闭音频转写")
+    parser.add_argument("--srt", action="append", default=[], help="导入公开 SRT，格式为 分P编号=文件路径")
+    parser.add_argument("--srt-url", action="append", default=[], help="公开 SRT 来源，格式为 分P编号=HTTPS地址")
+    parser.add_argument("--language", help="可选的导入字幕语言，例如 zh")
     args = parser.parse_args()
     if not BVID.fullmatch(args.bvid):
         parser.error("BV 号格式错误")
-    HOME.mkdir(parents=True, exist_ok=True)
-    transcribe(args.bvid, args.model_dir)
+    try:
+        paths = page_options(args.srt, "--srt")
+        urls = page_options(args.srt_url, "--srt-url")
+        if paths.keys() != urls.keys():
+            raise ValueError("每份导入字幕必须提供来源地址")
+        imported = {page: (Path(path), urls[page]) for page, path in paths.items()}
+        selected = args.part or list(imported) or None
+        transcribe(args.bvid, args.model_dir, selected, imported, args.language, args.captions_only)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"{args.bvid}: {error}\n")
 
 
 if __name__ == "__main__":

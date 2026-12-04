@@ -1,1 +1,0 @@
-{"type":"object","properties":{"status":{"type":"string","enum":["success","partial","failed"]},"reason":{"type":"string"}},"required":["status","reason"],"additionalProperties":false}

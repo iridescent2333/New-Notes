@@ -40,3 +40,15 @@ python -B scripts/knowledge.py publish "审核增量.jsonl"
 B 站等视频资料分为发现候选和审核正文两个阶段。标题、简介和收藏信息用于发现。取得各分 P 的完整字幕或文字稿后，再逐条检查论点、分 P 和时间戳，形成可回查的出处。自动转写产生的条目应注明复核状态，引用时结合视频与原典核对。实际覆盖与运行状态见[整理日志](整理日志/)。
 
 架构沿用可追溯来源、生成索引和可复核增量发布。知识拟合在外部数据层完成，通过新增证据与纠错持续改善可检索内容。 [Andrej Karpathy 的 LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f)
+
+## B 站日常更新
+
+每日 12:00（北京时间）的本机 Windows 任务只刷新波奇分析账号的公开收藏。它保存收藏时间和新视频队列，轮询公开收藏夹首面并继续未完成的分页。只有平台收藏时间证实在基线之后的首次发现条目才进入日更队列。初筛使用标题与领域词，并在需要时调用纯文本模型。字幕、音轨识别和模型整理均可从已保存的进度续跑。
+
+模型摘要经过第二轮字幕证据检查后，按原视频、分 P 和时间位置写入 JSONL，再校验并同步。自动复核只检查摘要与字幕是否一致，识别准确度和外部事实仍需核对。平台拒绝或分页数量不一致时，状态保留缺口。
+
+本机 bilibili 目录下的 daily-run.log、daily-queue.json、inventory 和 review 保存进度。Windows 任务返回码 2 表示仍有平台覆盖缺口或待处理项目。来源与视频范围的汇总见整理日志。
+
+优先读取公开平台字幕或视频简介关联的公开 SRT。在缺少可用字幕时，转写器使用公开音轨与本机 Whisper。每个分 P 的时间戳、来源和实际覆盖分别保存。 [yt-dlp](https://github.com/yt-dlp/yt-dlp) · [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
+
+通过 Obsidian Web Clipper 保存可见的带时间戳选段后，可以用 python -B scripts/bili_clip.py "剪藏文件.md" 导入。剪藏应保留视频 source 属性和 Transcript 或文字稿小节，时间行采用加粗时码后接分隔符与原文。导入记录在本机，覆盖默认标为选段待核。 [Web Clipper 模板说明](https://obsidian.md/help/web-clipper/templates)
