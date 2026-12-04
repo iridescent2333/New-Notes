@@ -168,6 +168,11 @@ def check_source(row):
             raise ValueError(f"invalid {field}")
     if "coverage" in row and not isinstance(row["coverage"], dict):
         raise ValueError("invalid coverage")
+    for key in ("genre", "note"):
+        if key in row and not isinstance(row[key], str):
+            raise ValueError(f"invalid {key}")
+    if "genre" in row and not row["genre"].strip():
+        raise ValueError("empty genre")
 
 
 def text_list(values, allow_empty=False):
@@ -223,13 +228,14 @@ def check_observations(observations):
             raise ValueError("missing observation context")
 
 
-def write_release(path, rows):
+def write_release(path, rows, machine_index=False):
     groups = defaultdict(list)
     for row in rows:
         group = "来源" if row["record_type"] == "source" else row["discipline"]
         groups[group].append(row)
     files = []
     source_locations = {}
+    locations = {}
     framework_locations = defaultdict(list)
     for group, records in sorted(groups.items()):
         records.sort(key=lambda row: (normalize(row["title"]), row["id"]))
@@ -248,6 +254,7 @@ def write_release(path, rows):
             payload.extend(line)
             shard.append(row)
             location = [f"{group}/{number:03d}.jsonl", len(shard)]
+            locations[row["id"]] = location
             if group == "来源":
                 source_locations[row["id"]] = location
             for framework in row.get("frameworks", []):
@@ -275,6 +282,10 @@ def write_release(path, rows):
             key: {"title": FRAMEWORKS[key], "rows": len(records), "entries": records}
             for key, records in sorted(framework_locations.items())
         }
+    if machine_index:
+        from knowledge_model import write_machine_index
+
+        write_machine_index(path, manifest, rows, locations)
     (path / "范围.json").write_bytes(json_bytes(manifest))
     lines = [
         "# 读取索引", "", "按问题选择学科分片，再用记录的来源 ID 查询来源表。",
@@ -284,6 +295,8 @@ def write_release(path, rows):
     ]
     if framework_locations:
         lines[3:3] = ["按 [学习体系](../体系索引.md) 阅读，并用范围文件的 frameworks 查看条目位置。", ""]
+    if machine_index:
+        lines[3:3] = ["[机器索引与质量报告](范围.json) · [检索协议](../检索协议.md)", ""]
     for entry in files:
         file = entry["file"]
         topics = "、".join(entry["topics"]).replace("|", "\\|").replace("\n", " ")
@@ -305,7 +318,7 @@ def write_shard(path, group, number, payload, rows):
 
 
 def release_rows(path):
-    files = sorted(path.glob("*/*.jsonl"))
+    files = sorted(file for file in path.glob("*/*.jsonl") if file.parent.name != "机器")
     if not files:
         raise ValueError(f"{path} does not have any JSONL shards")
     return [row for file in files for row in read_rows(file)]
@@ -316,7 +329,8 @@ def verify(path):
     validate(rows)
     with tempfile.TemporaryDirectory(prefix="third-brain-verify-") as scratch:
         expected = Path(scratch)
-        write_release(expected, rows)
+        manifest = json.loads((path / '范围.json').read_bytes())
+        write_release(expected, rows, machine_index='machine_index' in manifest)
         names = {file.relative_to(expected) for file in expected.rglob("*") if file.is_file()}
         actual = {file.relative_to(path) for file in path.rglob("*") if file.is_file()}
         if actual != names or any((path / name).read_bytes() != (expected / name).read_bytes() for name in names):
@@ -330,9 +344,9 @@ def publish(batch, preserve_existing_sources=False):
     lock.mkdir()
     try:
         current = verify(RELEASE) if RELEASE.exists() else []
-        updates = list(read_rows(batch))
+        updates = list(read_rows(batch)) if batch is not None else []
         update_ids = [row.get("id") for row in updates]
-        if not updates or len(set(update_ids)) != len(update_ids):
+        if (batch is not None and not updates) or len(set(update_ids)) != len(update_ids):
             raise ValueError("batch must contain distinct IDs and at least one record")
         by_id = {row["id"]: row for row in current}
         if preserve_existing_sources:
@@ -344,7 +358,7 @@ def publish(batch, preserve_existing_sources=False):
                         raise ValueError("existing source identity differs")
             updates = [row for row in updates
                        if not (row.get("record_type") == "source" and row["id"] in by_id)]
-        if all(row == by_id.get(row["id"]) for row in updates):
+        if batch is not None and all(row == by_id.get(row["id"]) for row in updates):
             return current
         by_id.update((row["id"], row) for row in updates)
         merged = list(by_id.values())
@@ -355,7 +369,7 @@ def publish(batch, preserve_existing_sources=False):
         try:
             staged = scratch / "staged"
             staged.mkdir()
-            write_release(staged, merged)
+            write_release(staged, merged, machine_index=True)
             verify(staged)
             rename_release(staged, previous)
             installed = True
@@ -388,13 +402,13 @@ def terms(value):
     return result
 
 
-def search(query, discipline, limit, budget, framework=None):
+def rank_baseline(query, discipline=None, framework=None):
     wanted = terms(query)
     if not wanted:
         raise ValueError("enter a keyword or question")
     scored = []
     for file in sorted(RELEASE.glob("*/*.jsonl")):
-        if file.parent.name == "来源" or discipline and file.parent.name != discipline:
+        if file.parent.name in {"来源", "机器"} or discipline and file.parent.name != discipline:
             continue
         for number, row in enumerate(read_rows(file), 1):
             if framework and framework not in row.get("frameworks", []):
@@ -407,9 +421,13 @@ def search(query, discipline, limit, budget, framework=None):
                 if normalize(query) in normalize(labels):
                     score += 6
                 scored.append((-score, file.relative_to(ROOT).as_posix(), number, row))
+    return sorted(scored)
+
+
+def search(query, discipline, limit, budget, framework=None):
     remaining = budget
     emitted = 0
-    for score, file, number, row in sorted(scored):
+    for score, file, number, row in rank_baseline(query, discipline, framework):
         characters = len(row["title"]) + len(row["summary"])
         if characters > remaining:
             continue
@@ -425,6 +443,7 @@ def main():
     parser = argparse.ArgumentParser(description="第三大脑 JSONL 发布与检索")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("verify")
+    commands.add_parser("reindex", help="从当前已验证的 JSONL 重建发布索引")
     publisher = commands.add_parser("publish")
     publisher.add_argument("batch", type=Path, help="审核后的 UTF-8 JSONL 增量")
     publisher.add_argument("--preserve-existing-sources", action="store_true",
@@ -442,7 +461,12 @@ def main():
                 parser.error("--limit and --budget must be greater than zero")
             search(args.query, args.discipline, args.limit, args.budget, args.framework)
             return
-        rows = publish(args.batch, args.preserve_existing_sources) if args.command == "publish" else verify(RELEASE)
+        if args.command == "publish":
+            rows = publish(args.batch, args.preserve_existing_sources)
+        elif args.command == "reindex":
+            rows = publish(None)
+        else:
+            rows = verify(RELEASE)
         counts = Counter(row["record_type"] for row in rows)
         print(f"Verified {counts['knowledge']} knowledge records, {counts['source']} sources")
     except (OSError, KeyError, TypeError, ValueError) as error:

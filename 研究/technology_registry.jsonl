@@ -1,0 +1,11 @@
+{"technology":"external_rag","status":"adopted","references":["rag","fair"],"reason":"使用可追溯外部语料及按需读取；模型权重不变。"}
+{"technology":"fts5_bm25","status":"adopted","references":["fts5","beir"],"reason":"保持样本 Recall@5 并降低本机排名延迟。"}
+{"technology":"rrf","status":"optional","references":["rrf","beir"],"reason":"已实现词面与 BM25 融合；本轮样本未带来召回增益且更慢。"}
+{"technology":"dense_and_cross_encoder","status":"deferred","references":["dpr","beir","colbert"],"reason":"先扩充改写、术语别名与硬负例，再比较向量与重排的成本。"}
+{"technology":"contextual_retrieval","status":"deferred","references":["contextual"],"reason":"先缺失字段和来源边界补录，再测试额外摘要。"}
+{"technology":"hierarchical_graph_rag","status":"deferred","references":["raptor","graphrag","lightrag"],"reason":"在长文和多跳测试扩大后比较。当前保存可重建引用图与主题连边。"}
+{"technology":"ontology_temporal","status":"partial","references":["prov","skos","shacl"],"reason":"明确引用和主题关系；实体消歧、时序关系、本体约束待证据与评估。"}
+{"technology":"active_learning_conflicts","status":"partial","references":["data-centric"],"reason":"以审阅队列承接同名候选，需独立样本验证近似重复、冲突、过期与人工反馈。"}
+{"technology":"agentic","status":"deferred","references":["agentic"],"reason":"本机查询和索引已可确定性执行，复杂研究需要权限受控的拆问评估。"}
+{"technology":"evaluation","status":"adopted","references":["beir","ragas"],"reason":"版本化人工指定目标 ID 评估，生成类指标留待独立答案标注。"}
+{"technology":"schema_governance","status":"adopted","references":["schema","prov","fair"],"reason":"版本 ID、可查来源、行级结构和跨行一致性双重验证。"}

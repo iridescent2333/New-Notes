@@ -52,3 +52,5 @@ B 站等视频资料分为发现候选和审核正文两个阶段。标题、简
 优先读取公开平台字幕或视频简介关联的公开 SRT。在缺少可用字幕时，转写器使用公开音轨与本机 Whisper。每个分 P 的时间戳、来源和实际覆盖分别保存。 [yt-dlp](https://github.com/yt-dlp/yt-dlp) · [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
 
 通过 Obsidian Web Clipper 保存可见的带时间戳选段后，可以用 python -B scripts/bili_clip.py "剪藏文件.md" 导入。剪藏应保留视频 source 属性和 Transcript 或文字稿小节，时间行采用加粗时码后接分隔符与原文。导入记录在本机，覆盖默认标为选段待核。 [Web Clipper 模板说明](https://obsidian.md/help/web-clipper/templates)
+
+机器检索入口、可重现评估、结构治理及路线见 [检索协议](知识库/检索协议.md) 和 [架构与审计](研究/架构与审计.md)。公开范围清单包括机器索引的文件路径、哈希和行数。
